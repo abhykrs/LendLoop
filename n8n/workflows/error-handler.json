@@ -1,0 +1,91 @@
+{
+  "id": "LLerrorHandler01",
+  "name": "LendLoop - Error handler",
+  "active": false,
+  "nodes": [
+    {
+      "id": "ff7b31b5-8eab-47ee-a88d-5939f59f44a9",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "89b70ea8-b11a-4d73-a67f-920dde401c09",
+      "name": "Build signed report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// ---- LendLoop signing prelude (inlined into Code nodes by scripts/build-n8n.mjs) ----\n// Mirrors convex/lib/hmac.ts. Secret comes from the container env, never the workflow JSON.\nconst crypto = require('crypto');\nconst SECRET = $env.LENDLOOP_HMAC_SECRET;\nconst CONVEX = String($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst MAX_SKEW_SECONDS = 300;\nif (!SECRET) throw new Error('LENDLOOP_HMAC_SECRET is not set in the n8n environment');\nfunction canonicalJson(v) {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';\n  return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort()\n    .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';\n}\nfunction hmac(ts, scope, body) {\n  return crypto.createHmac('sha256', SECRET).update(ts + '.' + scope + '.' + body).digest('hex');\n}\nfunction signedHeaders(scope, body) {\n  const ts = String(Math.floor(Date.now() / 1000));\n  return { 'X-LendLoop-Timestamp': ts, 'X-LendLoop-Signature': hmac(ts, scope, body) };\n}\nfunction redactEmail(email) {\n  return String(email).replace(/^(.).*(@.*)$/, '$1***$2');\n}\n// ---- end prelude ----\n\n// Error Trigger payload: execution errors carry $json.execution, trigger\n// errors (e.g. a schedule failed to fire) carry $json.trigger instead.\nconst d = $input.first().json;\nconst exec = d.execution || {};\nconst err = exec.error || (d.trigger && d.trigger.error) || {};\nconst report = {\n  executionId: String(exec.id || 'trigger-' + Date.now()),\n  workflow: (d.workflow && d.workflow.name) || 'unknown workflow',\n  node: exec.lastNodeExecuted || (err.node && err.node.name) || undefined,\n  message: String(err.message || 'Unknown error').slice(0, 400),\n};\nconsole.error('[lendloop] workflow failed: ' + report.workflow + ' / ' + report.node + ': ' + report.message);\nconst body = JSON.stringify(report);\nreturn [{ json: { url: CONVEX + '/n8n/workflow-error', body, headers: signedHeaders('workflow-error', body) } }];\n"
+      }
+    },
+    {
+      "id": "5a3178d8-6ee7-411c-ad6f-885f08505143",
+      "name": "POST to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.headers) }}",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Build signed report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build signed report": {
+      "main": [
+        [
+          {
+            "node": "POST to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

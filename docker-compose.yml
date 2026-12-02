@@ -1,0 +1,55 @@
+# Local n8n for LendLoop.
+#   cp n8n/.env.example n8n/.env   # fill in the secrets
+#   docker compose up
+# On first start the one-shot `n8n-import` service loads the three workflows
+# from ./n8n/workflows into n8n's database; then `n8n` starts.
+# Secrets live only in n8n/.env (git-ignored), never in workflow JSON.
+
+x-n8n: &n8n
+  image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-latest}
+  env_file: ./n8n/.env
+  environment:
+    # Code nodes need Node's crypto for HMAC, and read the secret via $env.
+    NODE_FUNCTION_ALLOW_BUILTIN: crypto
+    N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+    GENERIC_TIMEZONE: UTC
+    TZ: UTC
+    N8N_DIAGNOSTICS_ENABLED: "false"
+    N8N_PERSONALIZATION_ENABLED: "false"
+    WEBHOOK_URL: http://localhost:5678/
+  volumes:
+    - n8n_data:/home/node/.n8n
+    - ./n8n/workflows:/workflows:ro
+  extra_hosts:
+    # Lets n8n reach a Convex local backend running on the host (port 3211).
+    - "host.docker.internal:host-gateway"
+
+services:
+  n8n-import:
+    <<: *n8n
+    restart: "no"
+    # Imports once; later `up`s keep your activation state and edits.
+    # To force a re-import: docker compose run --rm n8n-import-force
+    entrypoint:
+      - /bin/sh
+      - -c
+      - '[ -f /home/node/.n8n/.lendloop-imported ] && echo "workflows already imported" && exit 0;
+        n8n import:workflow --separate --input=/workflows && touch /home/node/.n8n/.lendloop-imported'
+
+  n8n-import-force:
+    <<: *n8n
+    restart: "no"
+    profiles: ["tools"]
+    entrypoint: ["/bin/sh", "-c", "n8n import:workflow --separate --input=/workflows"]
+
+  n8n:
+    <<: *n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    depends_on:
+      n8n-import:
+        condition: service_completed_successfully
+
+volumes:
+  n8n_data:

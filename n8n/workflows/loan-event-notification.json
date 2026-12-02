@@ -1,0 +1,323 @@
+{
+  "id": "LLloanEventNtfy1",
+  "name": "LendLoop - Loan event notification",
+  "active": false,
+  "nodes": [
+    {
+      "id": "d20506ca-fef0-48d5-a6ad-6814e697dfb4",
+      "name": "Loan event webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-loan-event",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "webhookId": "f84f93eb-0461-4362-ac0c-5dff053664b4"
+    },
+    {
+      "id": "14b781ca-627d-4ce8-a2d4-bc0295c20ab8",
+      "name": "Verify HMAC signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// ---- LendLoop signing prelude (inlined into Code nodes by scripts/build-n8n.mjs) ----\n// Mirrors convex/lib/hmac.ts. Secret comes from the container env, never the workflow JSON.\nconst crypto = require('crypto');\nconst SECRET = $env.LENDLOOP_HMAC_SECRET;\nconst CONVEX = String($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst MAX_SKEW_SECONDS = 300;\nif (!SECRET) throw new Error('LENDLOOP_HMAC_SECRET is not set in the n8n environment');\nfunction canonicalJson(v) {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';\n  return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort()\n    .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';\n}\nfunction hmac(ts, scope, body) {\n  return crypto.createHmac('sha256', SECRET).update(ts + '.' + scope + '.' + body).digest('hex');\n}\nfunction signedHeaders(scope, body) {\n  const ts = String(Math.floor(Date.now() / 1000));\n  return { 'X-LendLoop-Timestamp': ts, 'X-LendLoop-Signature': hmac(ts, scope, body) };\n}\nfunction redactEmail(email) {\n  return String(email).replace(/^(.).*(@.*)$/, '$1***$2');\n}\n// ---- end prelude ----\n\n// Verifies the HMAC on an incoming loan event from Convex.\n// Convex signs canonical JSON, so we re-canonicalize the parsed body.\nconst item = $input.first().json;\nconst h = item.headers || {};\nconst ts = h['x-lendloop-timestamp'];\nconst sig = String(h['x-lendloop-signature'] || '');\nconst now = Math.floor(Date.now() / 1000);\nlet reason = '';\nif (!ts || !sig) reason = 'missing signature headers';\nelse if (!/^\\d{1,12}$/.test(ts) || Math.abs(now - Number(ts)) > MAX_SKEW_SECONDS) reason = 'stale or malformed timestamp';\nelse {\n  const expected = Buffer.from(hmac(ts, 'loan-event', canonicalJson(item.body)), 'hex');\n  const given = Buffer.from(sig, 'hex');\n  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) reason = 'bad signature';\n}\nif (reason) {\n  // Logged for operators; the caller only ever sees a generic 401.\n  console.warn('[lendloop] rejected loan event: ' + reason);\n  return [{ json: { valid: false } }];\n}\nreturn [{ json: { valid: true, event: item.body } }];\n"
+      }
+    },
+    {
+      "id": "3941e67c-9e3d-4021-a96a-b960e26559c5",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "768fa69f-ed88-44a3-a5f2-d0bbe685c7e4",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "813a9b40-7b53-4c27-ada3-f1b23dcf5507",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        480
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "9275cea9-b220-4bc1-a4ec-0558b95b0d96",
+      "name": "Dedupe by idempotency key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Idempotency: Convex may retry a delivery we already handled (e.g. our 200\n// got lost). Keys are remembered in workflow static data for 7 days.\n// Note: static data persists only for active (production) executions.\nconst store = $getWorkflowStaticData('global');\nstore.seen = store.seen || {};\nconst now = Date.now();\nfor (const [k, at] of Object.entries(store.seen)) if (now - at > 7 * 86400000) delete store.seen[k];\nconst event = $input.first().json.event;\nreturn [{ json: { event, duplicate: Boolean(store.seen[event.idempotencyKey]) } }];\n"
+      }
+    },
+    {
+      "id": "38262099-96a9-49e1-a18e-88265fd27ab0",
+      "name": "Already delivered?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "464cef30-438d-4012-afb4-4c43d4352166",
+              "leftValue": "={{ $json.duplicate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4cdc3938-9ec8-46c7-a917-ff9b7ad01a91",
+      "name": "Respond 200 (duplicate)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        60
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":true,\"duplicate\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "e9a04706-61bb-4b7b-ac89-7fc916c05a96",
+      "name": "Compose message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        280
+      ],
+      "parameters": {
+        "jsCode": "// Builds the message using only the minimal fields Convex sent.\r\nconst e = $input.first().json.event;\r\nconst dates = e.startDate === e.endDate ? e.startDate : e.startDate + ' to ' + e.endDate;\r\nconst lines = {\r\n  'loan.requested': e.counterpartyFirstName + ' would like to borrow your ' + e.tool + ' (' + dates + ').',\r\n  'loan.approved': e.counterpartyFirstName + ' approved your request for the ' + e.tool + ' (' + dates + ').',\r\n  'loan.declined': 'Your request for the ' + e.tool + ' (' + dates + ') was declined.',\r\n  'loan.returned': 'Thanks for returning the ' + e.tool + '. The loan is closed.',\r\n  'loan.cancelled': e.counterpartyFirstName + ' withdrew their request for your ' + e.tool + ' (' + dates + ').',\r\n};\r\nconst subjects = {\r\n  'loan.requested': 'New borrow request',\r\n  'loan.approved': 'Request approved',\r\n  'loan.declined': 'Request declined',\r\n  'loan.returned': 'Loan closed',\r\n  'loan.cancelled': 'Request withdrawn',\r\n};\r\nconst text = lines[e.event];\r\nif (!text) throw new Error('Unknown event type: ' + e.event);\r\nreturn [{ json: {\r\n  idempotencyKey: e.idempotencyKey,\r\n  to: e.recipient.email,\r\n  subject: 'LendLoop: ' + subjects[e.event],\r\n  text: 'Hi ' + e.recipient.firstName + ',\\n\\n' + text + (e.link ? '\\n\\nOpen LendLoop: ' + e.link : ''),\r\n} }];\r\n"
+      }
+    },
+    {
+      "id": "bb2f4936-9458-4bff-a92d-9d26176e7fb5",
+      "name": "Deliver (mock: log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        280
+      ],
+      "parameters": {
+        "jsCode": "// ---- LendLoop signing prelude (inlined into Code nodes by scripts/build-n8n.mjs) ----\n// Mirrors convex/lib/hmac.ts. Secret comes from the container env, never the workflow JSON.\nconst crypto = require('crypto');\nconst SECRET = $env.LENDLOOP_HMAC_SECRET;\nconst CONVEX = String($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst MAX_SKEW_SECONDS = 300;\nif (!SECRET) throw new Error('LENDLOOP_HMAC_SECRET is not set in the n8n environment');\nfunction canonicalJson(v) {\n  if (v === null || typeof v !== 'object') return JSON.stringify(v);\n  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';\n  return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort()\n    .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k])).join(',') + '}';\n}\nfunction hmac(ts, scope, body) {\n  return crypto.createHmac('sha256', SECRET).update(ts + '.' + scope + '.' + body).digest('hex');\n}\nfunction signedHeaders(scope, body) {\n  const ts = String(Math.floor(Date.now() / 1000));\n  return { 'X-LendLoop-Timestamp': ts, 'X-LendLoop-Signature': hmac(ts, scope, body) };\n}\nfunction redactEmail(email) {\n  return String(email).replace(/^(.).*(@.*)$/, '$1***$2');\n}\n// ---- end prelude ----\n\n// MOCK DELIVERY. Replace this node with a Send Email / Slack / Twilio node\n// that uses an n8n credential. Logs a redacted address to keep logs low-PII.\nconst m = $input.first().json;\nconsole.log('[lendloop] notify ' + redactEmail(m.to) + ' | ' + m.subject + ' | key=' + m.idempotencyKey);\nreturn [{ json: { ...m, delivered: true } }];\n"
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "57869c28-da8d-4b0c-a708-3b56e974caf8",
+      "name": "Remember key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        280
+      ],
+      "parameters": {
+        "jsCode": "// Mark as seen only AFTER delivery succeeded, so a failed run can be retried.\nconst store = $getWorkflowStaticData('global');\nstore.seen = store.seen || {};\nconst m = $input.first().json;\nstore.seen[m.idempotencyKey] = Date.now();\nreturn [{ json: { ok: true, idempotencyKey: m.idempotencyKey } }];\n"
+      }
+    },
+    {
+      "id": "ff260f7e-36aa-4d7b-a986-10d4147d955a",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        280
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"ok\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Loan event webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Dedupe by idempotency key",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dedupe by idempotency key": {
+      "main": [
+        [
+          {
+            "node": "Already delivered?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already delivered?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 (duplicate)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compose message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose message": {
+      "main": [
+        [
+          {
+            "node": "Deliver (mock: log)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deliver (mock: log)": {
+      "main": [
+        [
+          {
+            "node": "Remember key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remember key": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "LLerrorHandler01"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

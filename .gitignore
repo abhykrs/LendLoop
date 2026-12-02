@@ -1,0 +1,11 @@
+node_modules
+.next
+.env*.local
+.env
+n8n_data/
+*.tsbuildinfo
+next-env.d.ts
+.convex/
+
+# private notes, not part of the submission
+HANDOFF.md
